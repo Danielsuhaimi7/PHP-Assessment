@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>3D Periodic Table — Google Sheets Data</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: Arial, sans-serif; margin:0; overflow:hidden; background:#000; }
+    #menu {
+      position:fixed; left:10px; top:10px; z-index:999;
+      background:rgba(255,255,255,0.95); padding:10px; border-radius:8px;
+      box-shadow:0 2px 8px rgba(0,0,0,.2);
+    }
+    #menu button { margin:4px; }
+    #signin { margin-bottom:8px; }
+    #container { width:100vw; height:100vh; }
+
+    .element {
+      width:120px; height:140px; box-sizing:border-box; border-radius:8px;
+      color:#fff; display:flex; flex-direction:column; align-items:center;
+      justify-content:center; font-family:Arial; font-size:14px;
+      padding:8px; text-align:center; box-shadow:0 6px 10px rgba(0,0,0,0.5);
+      transition:transform 0.3s, box-shadow 0.3s;
+      cursor: pointer;
+    }
+
+    .symbol { font-size:16px; font-weight:700; margin-bottom:6px; }
+    .info { font-size:12px; opacity:.9; }
+
+    /* Popup overlay */
+    #overlay {
+      position: fixed;
+      top: 0; left: 0;
+      width: 100vw; height: 100vh;
+      background: rgba(0,0,0,0.85);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+    }
+
+    #overlay-content {
+      background: #1c1c1c;
+      color: white;
+      padding: 30px;
+      border-radius: 12px;
+      width: 350px;
+      text-align: center;
+      box-shadow: 0 0 20px rgba(255,255,255,0.3);
+      position: relative;
+      animation: popin 0.3s ease;
+    }
+
+    #overlay-content img {
+      width: 120px;
+      height: 120px;
+      border-radius: 50%;
+      object-fit: cover;
+      margin-bottom: 10px;
+    }
+
+    #close-overlay {
+      position: absolute;
+      top: 10px;
+      right: 15px;
+      background: transparent;
+      border: none;
+      color: white;
+      font-size: 22px;
+      cursor: pointer;
+    }
+
+    @keyframes popin {
+      from { transform: scale(0.8); opacity: 0; }
+      to { transform: scale(1); opacity: 1; }
+    }
+  </style>
+
+  <!-- Three.js + CSS3DRenderer -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.140.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.140.0/examples/js/renderers/CSS3DRenderer.js"></script>
+
+  <!-- Google Identity + GAPI -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script src="https://apis.google.com/js/api.js"></script>
+
+  <!-- Tween.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tween.js/18.6.4/tween.umd.js"></script>
+</head>
+
+<body>
+  <div id="menu">
+    <div id="signin">
+      <button id="signin-btn">Sign in with Google</button>
+    </div>
+
+    <div id="buttons" style="display:none;">
+      <button id="btn-table">Table</button>
+      <button id="btn-sphere">Sphere</button>
+      <button id="btn-helix">Helix</button>
+      <button id="btn-grid">Grid</button>
+      <span id="status" style="margin-left:8px; font-size:12px;"></span>
+    </div>
+  </div>
+
+  <div id="container"></div>
+
+  <!-- Popup overlay for overview -->
+  <div id="overlay">
+    <div id="overlay-content">
+      <button id="close-overlay">&times;</button>
+      <img id="ov-img" src="" alt="photo">
+      <h2 id="ov-name"></h2>
+      <p id="ov-age"></p>
+      <p id="ov-country"></p>
+      <p id="ov-interest"></p>
+      <p id="ov-worth" style="font-weight:bold;color:#4caf50;"></p>
+    </div>
+  </div>
+
+  <script>
+  const SPREADSHEET_ID = '1yOsaAojXgs9z5MLurltzJuulPQBw5d2r-KQRCuLBftA';
+  const SHEET_RANGE = 'Data Template!A2:F100';
+  const CLIENT_ID = '185452076073-8t77437ficdr6nq2uh34buh16e0qfohl.apps.googleusercontent.com';
+  const API_KEY = '';
+
+  let accessToken = null;
+  let dataRows = [];
+  const objects = [];
+  const targets = { table:[], sphere:[], helix:[], grid:[] };
+  let camera, scene, renderer;
+
+  function parseMoney(s) {
+    if (!s) return 0;
+    const num = parseFloat(s.replace(/[^\d.-]/g, ''));
+    return isNaN(num)?0:num;
+  }
+  function colorForNetWorth(n) {
+    if (n < 100000) return '#d32f2f';
+    if (n < 200000) return '#ff9800';
+    return '#2e7d32';
+  }
+
+  document.getElementById('signin-btn').addEventListener('click', () => {
+    const tokenClient = google.accounts.oauth2.initTokenClient({
+      client_id: CLIENT_ID,
+      scope: 'https://www.googleapis.com/auth/spreadsheets.readonly',
+      callback: async (tokenResponse) => {
+        accessToken = tokenResponse.access_token;
+        document.getElementById('signin').style.display = 'none';
+        document.getElementById('buttons').style.display = 'block';
+        document.getElementById('status').textContent = "Signed in, loading sheet...";
+        await loadSheetData();
+      },
+    });
+    tokenClient.requestAccessToken();
+  });
+
+  async function loadSheetData() {
+    try {
+      await new Promise((resolve) => {
+        gapi.load('client', async () => {
+          await gapi.client.init({
+            apiKey: API_KEY,
+            discoveryDocs: ["https://sheets.googleapis.com/$discovery/rest?version=v4"]
+          });
+          gapi.client.setToken({ access_token: accessToken });
+          resolve();
+        });
+      });
+
+      const res = await gapi.client.sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: SHEET_RANGE
+      });
+
+      const rows = res.result.values || [];
+      if (!rows.length) {
+        document.getElementById('status').textContent = "No data found.";
+        return;
+      }
+
+      dataRows = rows.map((r, i) => ({
+        id: i+1,
+        name: r[0] || "",
+        photo: r[1] || "",
+        age: r[2] || "",
+        country: r[3] || "",
+        interest: r[4] || "",
+        netWorthRaw: r[5] || "",
+        netWorth: parseMoney(r[5] || "")
+      }));
+
+      document.getElementById('status').textContent = "Loaded " + dataRows.length + " records";
+      setupScene();
+    } catch (err) {
+      console.error(err);
+      document.getElementById('status').textContent = "Error loading sheet data: " + err.message;
+    }
+  }
+
+  function setupScene() {
+    const container = document.getElementById('container');
+    camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 1, 10000);
+    camera.position.z = 3000;
+    scene = new THREE.Scene();
+    renderer = new THREE.CSS3DRenderer();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    container.appendChild(renderer.domElement);
+
+    dataRows.forEach((row, i) => {
+      const element = document.createElement('div');
+      element.className = 'element';
+      element.style.background = colorForNetWorth(row.netWorth);
+
+      const img = document.createElement('img');
+      img.src = row.photo;
+      img.style.width = '80px';
+      img.style.height = '80px';
+      img.style.borderRadius = '50%';
+      img.style.objectFit = 'cover';
+      img.style.marginBottom = '8px';
+
+      const symbol = document.createElement('div');
+      symbol.className = 'symbol';
+      symbol.textContent = row.name;
+
+      const info = document.createElement('div');
+      info.className = 'info';
+      info.innerHTML = `Age: ${row.age}<br>${row.country}`;
+
+      element.appendChild(img);
+      element.appendChild(symbol);
+      element.appendChild(info);
+
+      // click = show overview popup
+      element.addEventListener('click', (e) => {
+        e.stopPropagation();
+        showOverview(row);
+      });
+
+      const objectCSS = new THREE.CSS3DObject(element);
+      objectCSS.position.x = Math.random() * 4000 - 2000;
+      objectCSS.position.y = Math.random() * 4000 - 2000;
+      objectCSS.position.z = Math.random() * 4000 - 2000;
+      scene.add(objectCSS);
+      objects.push(objectCSS);
+    });
+
+    createTargets();
+    transform(targets.table, 2000);
+    window.addEventListener('resize', onWindowResize);
+    animate();
+
+    document.getElementById('btn-table').onclick = () => transform(targets.table, 2000);
+    document.getElementById('btn-sphere').onclick = () => transform(targets.sphere, 2000);
+    document.getElementById('btn-helix').onclick = () => transform(targets.helix, 2000);
+    document.getElementById('btn-grid').onclick = () => transform(targets.grid, 2000);
+  }
+
+  function showOverview(row) {
+    const overlay = document.getElementById('overlay');
+    overlay.style.display = 'flex';
+    document.getElementById('ov-img').src = row.photo;
+    document.getElementById('ov-name').textContent = row.name;
+    document.getElementById('ov-age').textContent = `Age: ${row.age}`;
+    document.getElementById('ov-country').textContent = `Country: ${row.country}`;
+    document.getElementById('ov-interest').textContent = `Interest: ${row.interest}`;
+    document.getElementById('ov-worth').textContent = `Net Worth: ${row.netWorthRaw}`;
+  }
+
+  document.getElementById('close-overlay').addEventListener('click', () => {
+    document.getElementById('overlay').style.display = 'none';
+  });
+
+  document.getElementById('overlay').addEventListener('click', (e) => {
+    if (e.target.id === 'overlay') {
+      document.getElementById('overlay').style.display = 'none';
+    }
+  });
+
+  function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  }
+
+  function createTargets() {
+    const N = objects.length;
+    const cols = 20, rows = 10;
+    const sepX = 140, sepY = 160;
+    for (let i=0; i<N; i++) {
+      const col = i % cols, row = Math.floor(i/cols);
+      const obj = new THREE.Object3D();
+      obj.position.x = (col - cols/2)*sepX;
+      obj.position.y = -(row - rows/2)*sepY;
+      targets.table.push(obj);
+    }
+
+    const radius = 800;
+    for (let i=0; i<N; i++) {
+      const phi = Math.acos(-1 + (2*i)/N);
+      const theta = Math.sqrt(N*Math.PI)*phi;
+      const obj = new THREE.Object3D();
+      obj.position.x = radius * Math.cos(theta) * Math.sin(phi);
+      obj.position.y = radius * Math.sin(theta) * Math.sin(phi);
+      obj.position.z = radius * Math.cos(phi);
+      const vector = new THREE.Vector3().copy(obj.position).multiplyScalar(2);
+      obj.lookAt(vector);
+      targets.sphere.push(obj);
+    }
+
+    const spacing = 40;
+    for (let i=0; i<N; i++) {
+      const obj = new THREE.Object3D();
+      const helixIndex = i % 2;
+      const t = Math.floor(i/2);
+      const angle = t * 0.4;
+      const x = Math.cos(angle + (helixIndex?Math.PI:0))*600;
+      const y = -(t - (N/4))*spacing;
+      const z = Math.sin(angle + (helixIndex?Math.PI:0))*600;
+      obj.position.set(x,y,z);
+      const look = new THREE.Vector3(Math.cos(angle)*600, y, Math.sin(angle)*600);
+      obj.lookAt(look);
+      targets.helix.push(obj);
+    }
+
+    const gx=5, gy=4, gz=10;
+    const sepGX=250, sepGY=250, sepGZ=250;
+    for (let i=0; i<N; i++) {
+      const xi=i%gx, yi=Math.floor((i/gx)%gy), zi=Math.floor(i/(gx*gy));
+      const obj=new THREE.Object3D();
+      obj.position.x=(xi-(gx-1)/2)*sepGX;
+      obj.position.y=(yi-(gy-1)/2)*sepGY;
+      obj.position.z=(zi-(gz-1)/2)*sepGZ;
+      targets.grid.push(obj);
+    }
+  }
+
+  function transform(targetsArray, duration) {
+    TWEEN.removeAll();
+    for (let i=0; i<objects.length; i++) {
+      const obj=objects[i];
+      const target=targetsArray[i % targetsArray.length];
+      new TWEEN.Tween(obj.position)
+        .to({x:target.position.x, y:target.position.y, z:target.position.z}, Math.random()*duration+duration)
+        .easing(TWEEN.Easing.Exponential.InOut)
+        .start();
+    }
+  }
+
+  function animate() {
+    requestAnimationFrame(animate);
+    TWEEN.update();
+    renderer.render(scene, camera);
+  }
+  </script>
+</body>
+</html>
